@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Infra · 工程笔记</title>
+  <meta name="description" content="大模型训练加速、系统性能剖析与 AI Infrastructure 工程实践笔记。" />
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="brand" href="index.html">
+        <span class="brand-mark">AI</span>
+        <span>AI Infra · Engineering Notes</span>
+      </a>
+      <nav class="nav-links" aria-label="主导航">
+        <a href="index.html" class="active">首页</a>
+        <a href="#featured">精选文章</a>
+        <a href="#writing">全部笔记</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Hero -->
+    <section class="hero">
+      <div class="hero-eyebrow">
+        <span class="hero-dot"></span>
+        AI Infrastructure · 大模型训练加速与系统工程
+      </div>
+      <h1>
+        用数据拆解系统瓶颈，<br />
+        把每一份算力<span class="accent-text">榨到实处</span>。
+      </h1>
+      <p class="hero-desc">
+        记录大模型训练加速与端到端性能调优的实战实验、系统瓶颈拆解与踩坑复盘，用最直观的图表把复杂的底层工程讲清楚。
+      </p>
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="posts/qwen36-training-optimization.html">
+          阅读最新长文
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M3.5 8H12.5M12.5 8L8.5 4M12.5 8L8.5 12" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </a>
+        <a class="btn btn-ghost" href="#writing">浏览全部笔记</a>
+      </div>
+    </section>
+
+    <!-- Key Impact Strip -->
+    <section class="metrics-strip" aria-label="代表项目核心成果">
+      <div class="metric-card">
+        <div class="metric-value"><span>+36.7%</span></div>
+        <div class="metric-label">多模态 MoE 训练吞吐提升</div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-value">26.5s → <span>19.4s</span></div>
+        <div class="metric-label">单步端到端耗时压缩</div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-value">24 组</div>
+        <div class="metric-label">单变量控制消融实验</div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-value"><span>100%</span></div>
+        <div class="metric-label">模型结构与训练精度无损</div>
+      </div>
+    </section>
+
+    <!-- Featured Article -->
+    <section class="section" id="featured">
+      <div class="section-head">
+        <h2 class="section-title">精选文章</h2>
+        <span class="section-sub">图文拆解 · 通俗可读</span>
+      </div>
+
+      <a class="featured-card" href="posts/qwen36-training-optimization.html">
+        <div class="featured-visual">
+          <!-- Crisp Preview Chart SVG -->
+          <svg viewBox="0 0 420 245" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="训练吞吐从 15.8% 提升到 21.5% 的阶梯曲线预览">
+            <rect width="420" height="245" rx="10" fill="#ffffff"/>
+            <text x="20" y="28" font-size="12" font-weight="700" fill="#111118">端到端算力利用率 (MFU) 演进</text>
+            <text x="20" y="45" font-size="10.5" fill="#707084">16 张国产算力卡 · 35B 混合多模态大模型</text>
+
+            <!-- Grid lines -->
+            <line x1="36" y1="196" x2="396" y2="196" stroke="#eceaf4" stroke-width="1"/>
+            <line x1="36" y1="152" x2="396" y2="152" stroke="#f2f1f8" stroke-width="1" stroke-dasharray="3 3"/>
+            <line x1="36" y1="108" x2="396" y2="108" stroke="#f2f1f8" stroke-width="1" stroke-dasharray="3 3"/>
+            <line x1="36" y1="64" x2="396" y2="64" stroke="#f2f1f8" stroke-width="1" stroke-dasharray="3 3"/>
+
+            <!-- Bars -->
+            <g font-size="10" text-anchor="middle">
+              <!-- Baseline 15.80 -->
+              <rect x="46" y="136" width="38" height="60" rx="5" fill="#e5e2f2"/>
+              <text x="65" y="129" font-weight="700" fill="#5c5c6e">15.8%</text>
+              <text x="65" y="214" fill="#707084">起点</text>
+
+              <!-- Comm 17.08 -->
+              <rect x="104" y="123" width="38" height="73" rx="5" fill="#d3c2fb"/>
+              <text x="123" y="116" font-weight="700" fill="#5c5c6e">17.1%</text>
+              <text x="123" y="214" fill="#707084">边算边传</text>
+
+              <!-- Cache 18.25 -->
+              <rect x="162" y="111" width="38" height="85" rx="5" fill="#bc9cf9"/>
+              <text x="181" y="104" font-weight="700" fill="#5c5c6e">18.3%</text>
+              <text x="181" y="214" fill="#707084">精准缓存</text>
+
+              <!-- Fusion 19.97 -->
+              <rect x="220" y="93" width="38" height="103" rx="5" fill="#a271f8"/>
+              <text x="239" y="86" font-weight="700" fill="#5c5c6e">20.0%</text>
+              <text x="239" y="214" fill="#707084">合并杂活</text>
+
+              <!-- Balance 20.91 -->
+              <rect x="278" y="83" width="38" height="113" rx="5" fill="#8b42f7"/>
+              <text x="297" y="76" font-weight="700" fill="#5c10c6">20.9%</text>
+              <text x="297" y="214" fill="#707084">公平分活</text>
+
+              <!-- Final 21.54 -->
+              <rect x="336" y="74" width="44" height="122" rx="6" fill="#7a1cf6"/>
+              <text x="358" y="66" font-weight="800" fill="#7a1cf6">21.5%</text>
+              <text x="358" y="214" font-weight="700" fill="#111118">定长对齐</text>
+            </g>
+
+            <!-- Badge -->
+            <rect x="294" y="16" width="102" height="24" rx="12" fill="#f5f0ff"/>
+            <text x="345" y="32" font-size="11" font-weight="700" fill="#7a1cf6" text-anchor="middle">吞吐 +36.7%</text>
+          </svg>
+        </div>
+
+        <div class="featured-body">
+          <div class="post-meta">
+            <span class="tag">训练性能优化</span>
+            <span>2026 年 12 月</span>
+            <span>·</span>
+            <span>约 8 分钟阅读</span>
+          </div>
+          <h3>把多模态混合大模型的训练速度榨出 +36.7%</h3>
+          <p>
+            不改模型结构、不降一点精度、不玩指标口径游戏。我们用 24 组控制变量实验，从通信流水线、
+            精准后台缓存、合并碎片杂活、公平分活到标准定长对齐，一步步把 16 张卡的单步训练耗时从
+            26.5 秒压到了 19.4 秒。
+          </p>
+          <span class="read-more">
+            阅读完整图文拆解
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M3.5 8H12.5M12.5 8L8.5 4M12.5 8L8.5 12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+        </div>
+      </a>
+    </section>
+
+    <!-- Focus Areas -->
+    <section class="section">
+      <div class="section-head">
+        <h2 class="section-title">核心专题</h2>
+        <span class="section-sub">研究与实践方向</span>
+      </div>
+      <div class="card-grid-3">
+        <div class="info-card">
+          <div class="card-icon">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>
+            </svg>
+          </div>
+          <h3>端到端性能剖析</h3>
+          <p>用真实时间线定位每一毫秒花在了哪里，区分“真瓶颈”和“直觉错觉”，拒绝盲目拍脑袋优化。</p>
+        </div>
+        <div class="info-card">
+          <div class="card-icon">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="3" width="20" height="14" rx="2"/>
+              <line x1="8" y1="21" x2="16" y2="21"/>
+              <line x1="12" y1="17" x2="12" y2="21"/>
+            </svg>
+          </div>
+          <h3>分布式训练系统</h3>
+          <p>关注多机多卡并行调度、显存墙突破与多模态长短不均下的负载均衡，让集群真正齐步跑起来。</p>
+        </div>
+        <div class="info-card">
+          <div class="card-icon">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="12 2 2 7 12 12 22 7 12 2"/>
+              <polyline points="2 17 12 22 22 17"/>
+              <polyline points="2 12 12 17 22 12"/>
+            </svg>
+          </div>
+          <h3>算子与硬件协同</h3>
+          <p>结合芯片计算与带宽特征，消除无效数据拷贝与碎片小任务，让理论算力落到真实的吞吐数字上。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- All Posts -->
+    <section class="section" id="writing">
+      <div class="section-head">
+        <h2 class="section-title">全部文章</h2>
+        <span class="section-sub">持续更新中</span>
+      </div>
+      <div class="post-list">
+        <a class="post-row" href="posts/qwen36-training-optimization.html">
+          <div>
+            <div class="post-row-title">把多模态混合大模型的训练速度榨出 +36.7%</div>
+            <div class="post-row-desc">用五大步、24 组控制变量实验，通俗拆解 35B 混合架构多模态模型在 16 卡上的系统提速之路。</div>
+          </div>
+          <div class="post-row-right">
+            <div><span class="tag">已发布</span></div>
+            <div style="margin-top: 6px;">2026-12-24</div>
+          </div>
+        </a>
+
+        <div class="post-row upcoming">
+          <div>
+            <div class="post-row-title">为什么“把所有草稿搬到主机内存”反而会让训练崩溃？</div>
+            <div class="post-row-desc">预告 · 用水管和双缓冲的直觉，聊透显存墙下的异步卸载与 PCIe 带宽陷阱。</div>
+          </div>
+          <div class="post-row-right">
+            <div>整理中</div>
+          </div>
+        </div>
+
+        <div class="post-row upcoming">
+          <div>
+            <div class="post-row-title">看懂性能时间线：如何一眼揪出拖慢整台机器的“慢动作”</div>
+            <div class="post-row-desc">预告 · 新手友好的分布式训练性能排查图解指南。</div>
+          </div>
+          <div class="post-row-right">
+            <div>计划中</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div>© 2026 AI Infra · Engineering Notes</div>
+      <div>纯静态轻量站点</div>
+    </div>
+  </footer>
+</body>
+</html>
