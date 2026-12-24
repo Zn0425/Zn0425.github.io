@@ -1,0 +1,809 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>把多模态混合大模型的训练速度榨出 +36.7% · AI Infra 工程笔记</title>
+  <meta name="description" content="不改模型结构、不降一点精度：我们如何用 24 组控制变量实验，把 16 卡多模态混合大模型的训练速度提升 36.7%。" />
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <div class="reading-progress" id="readingProgress" aria-hidden="true"></div>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="brand" href="../index.html">
+        <span class="brand-mark">AI</span>
+        <span>AI Infra · Engineering Notes</span>
+      </a>
+      <nav class="nav-links" aria-label="主导航">
+        <a href="../index.html">首页</a>
+        <a href="../index.html#featured" class="active">精选文章</a>
+        <a href="../index.html#writing">全部笔记</a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="article-shell">
+    <article class="article-main">
+      <a class="back-link" href="../index.html">
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M12.5 8H3.5M3.5 8L7.5 4M3.5 8L7.5 12" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        返回首页
+      </a>
+
+      <header class="article-header">
+        <div class="post-meta">
+          <span class="tag">训练性能优化</span>
+          <span>2026 年 12 月 24 日</span>
+          <span>·</span>
+          <span>约 8 分钟阅读</span>
+        </div>
+        <h1>把多模态混合大模型的训练速度榨出 +36.7%</h1>
+        <p class="article-subtitle" style="margin-bottom: 0;">
+          不改模型结构、不降一丝精度、不换计算口径：我们如何用 24 组单变量实验，
+          把 16 张算力卡的训练耗时从每步 26.5 秒压到 19.4 秒。
+        </p>
+      </header>
+
+      <div class="prose">
+        <!-- Intro -->
+        <h2 id="intro">为什么要做这件事</h2>
+        <p>
+          训练一个大型多模态模型非常昂贵——它既要看懂图片和视频，又要读懂动辄几万字的长文本。
+          我们这次面对的是一款 <strong>350 亿总参数（每次只激活约 30 亿）</strong> 的新一代混合架构模型：
+          它把四分之三的层换成了更轻快的新型“线性记忆层”，只保留四分之一传统的“全局精读层”，再配上 256 个分工明确的专家子网络。
+        </p>
+        <p>
+          听起来很高效，但刚把任务跑在 16 张算力卡上时，结果并不理想：<strong>每一步要跑 26.5 秒，芯片算力利用率（MFU）只有 15.8%</strong>。
+          打个比方，相当于雇了一个 100 人的工程队，结果真正在低头干正事的还不到 16 个人，剩下 80 多个人要么在等材料、要么在重复返工、要么在互相干等。
+        </p>
+        <p>
+          我们给自己立了三条铁律：<strong>不改模型结构、不牺牲哪怕一点训练精度、一次只改一个地方</strong>。
+          经过整整 24 组严谨的对比实验（保留 16 项有效改进，果断回退 8 项无效尝试），最终把单步耗时压到了
+          <strong>19.41 秒（最快 18.77 秒）</strong>，每秒处理的真实数据量暴涨 <strong>+36.7%</strong>。
+        </p>
+
+        <!-- How to read the numbers -->
+        <h2 id="metrics">先看懂成绩单：别只盯着百分比</h2>
+        <p>
+          衡量训练快慢有两个常见指标：一个是<strong>算力利用率（MFU）</strong>，表示芯片理论算力用上了百分之几；
+          另一个是<strong>真实处理速度（tokens/秒）</strong>，也就是每秒实打实“消化”了多少词元。
+        </p>
+        <div class="editorial-note">
+          <strong>一个很容易踩的坑：</strong>相比传统全注意力模型，混合架构因为 75% 的层更轻快，处理同样长的文本所需的总计算量本来就少很多。
+          因此，即使跑出一样快、甚至更快的真实吞吐，它的算力利用率百分比数字天生会偏低。
+          再加上我们是“350 亿总参 / 30 亿激活”的稀疏专家模型，每步要搬运 12 倍于计算量的参数——所以评判优化好不好，
+          <strong>必须同时看算力利用率和真实处理速度</strong>，而且要保证前后统计口径完全一致。
+        </div>
+        <p>
+          下图记录了我们五大阶段一步步叠加下来的真实进展（你可以点击右上角切换查看三种视角）：
+        </p>
+
+        <!-- Figure 1: Cumulative Progress Chart (Interactive Switcher) -->
+        <figure class="figure-block">
+          <div class="chart-toolbar">
+            <div class="chart-title">图 1 · 五大优化阶段的累计收益演进</div>
+            <div class="chart-pills" role="tablist" aria-label="切换指标视图">
+              <button class="chart-pill active" data-target="mfu" type="button">算力利用率 (%)</button>
+              <button class="chart-pill" data-target="tps" type="button">真实吞吐 (tok/s)</button>
+              <button class="chart-pill" data-target="time" type="button">单步耗时 (秒)</button>
+            </div>
+          </div>
+
+          <!-- View A: MFU -->
+          <div data-chart-view="mfu">
+            <svg viewBox="0 0 680 300" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="五大优化阶段 MFU 从 15.80% 提升至 21.54%">
+              <defs>
+                <linearGradient id="gradFinal" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="#8b2cf5"/>
+                  <stop offset="100%" stop-color="#6412d6"/>
+                </linearGradient>
+              </defs>
+              <!-- Y grid -->
+              <g stroke="#ecebf3" stroke-width="1">
+                <line x1="56" y1="240" x2="652" y2="240"/>
+                <line x1="56" y1="185" x2="652" y2="185" stroke-dasharray="4 4"/>
+                <line x1="56" y1="130" x2="652" y2="130" stroke-dasharray="4 4"/>
+                <line x1="56" y1="75" x2="652" y2="75" stroke-dasharray="4 4"/>
+                <line x1="56" y1="30" x2="652" y2="30" stroke-dasharray="4 4"/>
+              </g>
+              <!-- Y labels -->
+              <g font-size="11.5" fill="#8b8ba0" text-anchor="end">
+                <text x="46" y="244">10%</text>
+                <text x="46" y="189">14%</text>
+                <text x="46" y="134">18%</text>
+                <text x="46" y="79">22%</text>
+                <text x="46" y="34">25%</text>
+              </g>
+
+              <!-- Peak pill badge (top-right, zero overlap) -->
+              <rect x="538" y="10" width="114" height="24" rx="12" fill="#effbf5" stroke="#b7ebd7"/>
+              <text x="595" y="26" font-size="11.5" font-weight="750" fill="#0b9d78" text-anchor="middle">稳态峰值 22.30%</text>
+
+              <!-- Bars: scale 10%..25% -> 210px height, y = 240 - (v-10)*14 -->
+              <!-- 15.80 -> h=81.2, y=158.8 -->
+              <g text-anchor="middle">
+                <rect x="76" y="159" width="66" height="81" rx="8" fill="#e6e4f2"/>
+                <text x="109" y="150" font-size="13" font-weight="800" fill="#5c5c6e">15.80%</text>
+                <text x="109" y="262" font-size="12" font-weight="600" fill="#434354">起点基线</text>
+                <text x="109" y="279" font-size="11" fill="#8b8ba0">26.50 秒</text>
+
+                <!-- 17.08 -> h=99.1, y=140.9 -->
+                <rect x="172" y="141" width="66" height="99" rx="8" fill="#d7c7fc"/>
+                <text x="205" y="132" font-size="13" font-weight="800" fill="#434354">17.08%</text>
+                <text x="205" y="116" font-size="11" font-weight="700" fill="#7a1cf6">+1.28 pp</text>
+                <text x="205" y="262" font-size="12" font-weight="600" fill="#434354">① 边算边传</text>
+                <text x="205" y="279" font-size="11" fill="#8b8ba0">24.52 秒</text>
+
+                <!-- 18.25 -> h=115.5, y=124.5 -->
+                <rect x="268" y="125" width="66" height="115" rx="8" fill="#c1a4fa"/>
+                <text x="301" y="116" font-size="13" font-weight="800" fill="#434354">18.25%</text>
+                <text x="301" y="100" font-size="11" font-weight="700" fill="#7a1cf6">+1.17 pp</text>
+                <text x="301" y="262" font-size="12" font-weight="600" fill="#434354">② 精准缓存</text>
+                <text x="301" y="279" font-size="11" fill="#8b8ba0">22.94 秒</text>
+
+                <!-- 19.97 -> h=139.6, y=100.4 -->
+                <rect x="364" y="100" width="66" height="140" rx="8" fill="#a87bf8"/>
+                <text x="397" y="91" font-size="13" font-weight="800" fill="#434354">19.97%</text>
+                <text x="397" y="75" font-size="11" font-weight="700" fill="#7a1cf6">+1.72 pp</text>
+                <text x="397" y="262" font-size="12" font-weight="600" fill="#434354">③ 合并杂活</text>
+                <text x="397" y="279" font-size="11" fill="#8b8ba0">20.97 秒</text>
+
+                <!-- 20.91 -> h=152.7, y=87.3 -->
+                <rect x="460" y="87" width="66" height="153" rx="8" fill="#8e4cf6"/>
+                <text x="493" y="78" font-size="13" font-weight="800" fill="#5c10c6">20.91%</text>
+                <text x="493" y="62" font-size="11" font-weight="700" fill="#7a1cf6">+0.94 pp</text>
+                <text x="493" y="262" font-size="12" font-weight="600" fill="#434354">④ 公平分活</text>
+                <text x="493" y="279" font-size="11" fill="#8b8ba0">19.98 秒</text>
+
+                <!-- 21.54 -> h=161.6, y=78.4 -->
+                <rect x="556" y="78" width="72" height="162" rx="9" fill="url(#gradFinal)"/>
+                <text x="592" y="69" font-size="14" font-weight="800" fill="#7a1cf6">21.54%</text>
+                <text x="592" y="52" font-size="11" font-weight="700" fill="#7a1cf6">+0.63 pp</text>
+                <text x="592" y="262" font-size="12.5" font-weight="800" fill="#111118">⑤ 定长对齐</text>
+                <text x="592" y="279" font-size="11" font-weight="600" fill="#7a1cf6">19.41 秒</text>
+              </g>
+            </svg>
+          </div>
+
+          <!-- View B: Throughput -->
+          <div data-chart-view="tps" style="display: none;">
+            <svg viewBox="0 0 680 300" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="真实吞吐从 39,550 提升至 54,046 tokens/s">
+              <g stroke="#ecebf3" stroke-width="1">
+                <line x1="60" y1="240" x2="652" y2="240"/>
+                <line x1="60" y1="185" x2="652" y2="185" stroke-dasharray="4 4"/>
+                <line x1="60" y1="130" x2="652" y2="130" stroke-dasharray="4 4"/>
+                <line x1="60" y1="75" x2="652" y2="75" stroke-dasharray="4 4"/>
+                <line x1="60" y1="30" x2="652" y2="30" stroke-dasharray="4 4"/>
+              </g>
+              <g font-size="11.5" fill="#8b8ba0" text-anchor="end">
+                <text x="52" y="244">30k</text>
+                <text x="52" y="189">38k</text>
+                <text x="52" y="134">46k</text>
+                <text x="52" y="79">54k</text>
+                <text x="52" y="34">60k</text>
+              </g>
+              <!-- scale 30k..60k -> 210px height, y = 240 - (v-30000)/30000 * 210 -->
+              <g text-anchor="middle">
+                <!-- 39550 -> y=173 -->
+                <rect x="78" y="173" width="66" height="67" rx="8" fill="#e6e4f2"/>
+                <text x="111" y="164" font-size="12.5" font-weight="800" fill="#5c5c6e">39,550</text>
+                <text x="111" y="262" font-size="12" font-weight="600" fill="#434354">起点基线</text>
+
+                <!-- 42760 -> y=151 -->
+                <rect x="174" y="151" width="66" height="89" rx="8" fill="#d7c7fc"/>
+                <text x="207" y="142" font-size="12.5" font-weight="800" fill="#434354">42,760</text>
+                <text x="207" y="262" font-size="12" font-weight="600" fill="#434354">① 边算边传</text>
+
+                <!-- 45710 -> y=130 -->
+                <rect x="270" y="130" width="66" height="110" rx="8" fill="#c1a4fa"/>
+                <text x="303" y="121" font-size="12.5" font-weight="800" fill="#434354">45,710</text>
+                <text x="303" y="262" font-size="12" font-weight="600" fill="#434354">② 精准缓存</text>
+
+                <!-- 50115 -> y=99 -->
+                <rect x="366" y="99" width="66" height="141" rx="8" fill="#a87bf8"/>
+                <text x="399" y="90" font-size="12.5" font-weight="800" fill="#434354">50,115</text>
+                <text x="399" y="262" font-size="12" font-weight="600" fill="#434354">③ 合并杂活</text>
+
+                <!-- 52470 -> y=83 -->
+                <rect x="462" y="83" width="66" height="157" rx="8" fill="#8e4cf6"/>
+                <text x="495" y="74" font-size="12.5" font-weight="800" fill="#5c10c6">52,470</text>
+                <text x="495" y="262" font-size="12" font-weight="600" fill="#434354">④ 公平分活</text>
+
+                <!-- 54046 -> y=72 -->
+                <rect x="558" y="72" width="72" height="168" rx="9" fill="#0b9d78"/>
+                <text x="594" y="63" font-size="13.5" font-weight="800" fill="#0b9d78">54,046</text>
+                <text x="594" y="47" font-size="11" font-weight="700" fill="#0b9d78">总提升 +36.7%</text>
+                <text x="594" y="262" font-size="12.5" font-weight="800" fill="#111118">⑤ 定长对齐</text>
+                <text x="594" y="279" font-size="11" fill="#0b9d78">峰值 55,886</text>
+              </g>
+            </svg>
+          </div>
+
+          <!-- View C: Step Time -->
+          <div data-chart-view="time" style="display: none;">
+            <svg viewBox="0 0 680 300" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="单步耗时从 26.50 秒压缩至 19.41 秒">
+              <g stroke="#ecebf3" stroke-width="1">
+                <line x1="56" y1="240" x2="652" y2="240"/>
+                <line x1="56" y1="185" x2="652" y2="185" stroke-dasharray="4 4"/>
+                <line x1="56" y1="130" x2="652" y2="130" stroke-dasharray="4 4"/>
+                <line x1="56" y1="75" x2="652" y2="75" stroke-dasharray="4 4"/>
+                <line x1="56" y1="30" x2="652" y2="30" stroke-dasharray="4 4"/>
+              </g>
+              <g font-size="11.5" fill="#8b8ba0" text-anchor="end">
+                <text x="46" y="244">15s</text>
+                <text x="46" y="189">19s</text>
+                <text x="46" y="134">23s</text>
+                <text x="46" y="79">27s</text>
+                <text x="46" y="34">30s</text>
+              </g>
+              <!-- scale 15..30 -> 210px height, y = 240 - (v-15)*14 -->
+              <g text-anchor="middle">
+                <!-- 26.50 -> y=79 -->
+                <rect x="76" y="79" width="66" height="161" rx="8" fill="#f5d0cc"/>
+                <text x="109" y="70" font-size="13" font-weight="800" fill="#c0392b">26.50s</text>
+                <text x="109" y="262" font-size="12" font-weight="600" fill="#434354">起点基线</text>
+
+                <!-- 24.52 -> y=107 -->
+                <rect x="172" y="107" width="66" height="133" rx="8" fill="#d7c7fc"/>
+                <text x="205" y="98" font-size="13" font-weight="800" fill="#434354">24.52s</text>
+                <text x="205" y="83" font-size="11" font-weight="700" fill="#0b9d78">-1.98s</text>
+                <text x="205" y="262" font-size="12" font-weight="600" fill="#434354">① 边算边传</text>
+
+                <!-- 22.94 -> y=129 -->
+                <rect x="268" y="129" width="66" height="111" rx="8" fill="#c1a4fa"/>
+                <text x="301" y="120" font-size="13" font-weight="800" fill="#434354">22.94s</text>
+                <text x="301" y="105" font-size="11" font-weight="700" fill="#0b9d78">-1.58s</text>
+                <text x="301" y="262" font-size="12" font-weight="600" fill="#434354">② 精准缓存</text>
+
+                <!-- 20.97 -> y=156 -->
+                <rect x="364" y="156" width="66" height="84" rx="8" fill="#a87bf8"/>
+                <text x="397" y="147" font-size="13" font-weight="800" fill="#434354">20.97s</text>
+                <text x="397" y="132" font-size="11" font-weight="700" fill="#0b9d78">-1.97s</text>
+                <text x="397" y="262" font-size="12" font-weight="600" fill="#434354">③ 合并杂活</text>
+
+                <!-- 19.98 -> y=170 -->
+                <rect x="460" y="170" width="66" height="70" rx="8" fill="#8e4cf6"/>
+                <text x="493" y="161" font-size="13" font-weight="800" fill="#5c10c6">19.98s</text>
+                <text x="493" y="146" font-size="11" font-weight="700" fill="#0b9d78">-0.99s</text>
+                <text x="493" y="262" font-size="12" font-weight="600" fill="#434354">④ 公平分活</text>
+
+                <!-- 19.41 -> y=178 -->
+                <rect x="556" y="178" width="72" height="62" rx="9" fill="#7a1cf6"/>
+                <text x="592" y="169" font-size="13.5" font-weight="800" fill="#7a1cf6">19.41s</text>
+                <text x="592" y="153" font-size="11" font-weight="700" fill="#0b9d78">共省 7.09s</text>
+                <text x="592" y="262" font-size="12.5" font-weight="800" fill="#111118">⑤ 定长对齐</text>
+                <text x="592" y="279" font-size="11" fill="#7a1cf6">最快 18.77s</text>
+              </g>
+            </svg>
+          </div>
+
+          <figcaption class="figure-caption">
+            <strong>图 1 说明：</strong>所有数据均在相同模型、相同硬件（16 张算力卡）、相同训练数据与统计口径下实测得出。
+            五个阶段按优化主题归类，最终稳态每步省下 <strong>7.09 秒</strong>（最快单步 18.77 秒，峰值 MFU 22.30%）。
+          </figcaption>
+        </figure>
+
+        <p>下面我们用最直白的方式，一关一关拆解这 7.09 秒到底是从哪抠出来的。</p>
+
+        <!-- Stage 1 -->
+        <h2 id="stage1">第一关：让 16 张卡“边干活边传文件”</h2>
+        <p>
+          大模型太大，单张卡装不下，所以 16 张卡平时各自只保管一部分参数；算到哪一层，再临时向大家把这一层的完整参数拼起来，用完立刻散掉。
+          听起来很省空间，但最初的调度非常呆板：<strong>算完一层 → 停手等下一层参数传过来 → 传完再算</strong>。
+          特别是在反向更新时，上一层刚回传完账本，下一层才开始慢悠悠要资料，光“干等传文件”每一步就浪费了近 6 秒。
+        </p>
+        <p>我们做了三件很直接的疏通工作：</p>
+        <ul>
+          <li><strong>提前发车（前后向双预取）</strong>：正在算第 10 层的时候，后台网络通道同时提前把第 11 层的参数搬过来；反过来更新参数时，也趁网络空闲提前把前一层需要的资料拉到位。</li>
+          <li><strong>别反复搬运“不改的东西”</strong>：负责看图的视觉模块在这次训练中是锁死不更新的，原本每步居然也要反复拆散、重新拉齐 54 次。改成常驻本地后，白白省下一大笔通信。</li>
+          <li><strong>给回传的快递“减重一半”</strong>：把反向汇总时的传输精度从 32 位改成 16 位，每步在 16 张卡之间流转的数据量直接从 <strong>490 GB 腰斩到 245 GB</strong>，既提速还顺带省了显存。</li>
+        </ul>
+
+        <!-- Figure 2: Pipeline Overlap Diagram -->
+        <figure class="figure-block">
+          <svg viewBox="0 0 680 232" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="优化前串行等待通信与优化后边算边传对比图">
+            <text x="16" y="24" font-size="13.5" font-weight="750" fill="#111118">优化前：干完一件事，再停下来等传文件（大量红色空等）</text>
+
+            <!-- Before tracks -->
+            <text x="16" y="57" font-size="11.5" font-weight="600" fill="#707084">计算通道</text>
+            <rect x="86" y="40" width="90" height="26" rx="5" fill="#d7c7fc"/>
+            <text x="131" y="57" font-size="11" font-weight="600" fill="#434354" text-anchor="middle">算第 N 层</text>
+
+            <rect x="180" y="40" width="76" height="26" rx="5" fill="#fdeceb" stroke="#e05246" stroke-dasharray="3 2"/>
+            <text x="218" y="57" font-size="11" font-weight="700" fill="#e05246" text-anchor="middle">原地干等</text>
+
+            <rect x="260" y="40" width="90" height="26" rx="5" fill="#d7c7fc"/>
+            <text x="305" y="57" font-size="11" font-weight="600" fill="#434354" text-anchor="middle">算第 N+1 层</text>
+
+            <rect x="354" y="40" width="76" height="26" rx="5" fill="#fdeceb" stroke="#e05246" stroke-dasharray="3 2"/>
+            <text x="392" y="57" font-size="11" font-weight="700" fill="#e05246" text-anchor="middle">原地干等</text>
+
+            <rect x="434" y="40" width="90" height="26" rx="5" fill="#d7c7fc"/>
+            <text x="479" y="57" font-size="11" font-weight="600" fill="#434354" text-anchor="middle">算第 N+2 层</text>
+
+            <text x="16" y="92" font-size="11.5" font-weight="600" fill="#707084">网络通道</text>
+            <rect x="180" y="75" width="76" height="24" rx="5" fill="#e9e8f0"/>
+            <text x="218" y="91" font-size="10.5" fill="#5c5c6e" text-anchor="middle">传 N+1 参数</text>
+            <rect x="354" y="75" width="76" height="24" rx="5" fill="#e9e8f0"/>
+            <text x="392" y="91" font-size="10.5" fill="#5c5c6e" text-anchor="middle">传 N+2 参数</text>
+            <rect x="528" y="75" width="96" height="24" rx="5" fill="#e9e8f0"/>
+            <text x="576" y="91" font-size="10.5" fill="#5c5c6e" text-anchor="middle">FP32 大包汇总</text>
+
+            <!-- Divider -->
+            <line x1="16" y1="118" x2="664" y2="118" stroke="#ecebf3" stroke-width="1"/>
+
+            <text x="16" y="142" font-size="13.5" font-weight="750" fill="#7a1cf6">优化后：计算与网络双轨并行，数据量再砍一半</text>
+
+            <!-- After tracks -->
+            <text x="16" y="174" font-size="11.5" font-weight="600" fill="#707084">计算通道</text>
+            <rect x="86" y="157" width="90" height="26" rx="5" fill="#7a1cf6"/>
+            <text x="131" y="174" font-size="11" font-weight="700" fill="#ffffff" text-anchor="middle">算第 N 层</text>
+
+            <rect x="180" y="157" width="90" height="26" rx="5" fill="#7a1cf6"/>
+            <text x="225" y="174" font-size="11" font-weight="700" fill="#ffffff" text-anchor="middle">算第 N+1 层</text>
+
+            <rect x="274" y="157" width="90" height="26" rx="5" fill="#7a1cf6"/>
+            <text x="319" y="174" font-size="11" font-weight="700" fill="#ffffff" text-anchor="middle">算第 N+2 层</text>
+
+            <rect x="368" y="157" width="90" height="26" rx="5" fill="#7a1cf6"/>
+            <text x="413" y="174" font-size="11" font-weight="700" fill="#ffffff" text-anchor="middle">算第 N+3 层</text>
+
+            <!-- Saved indicator -->
+            <rect x="468" y="157" width="166" height="26" rx="5" fill="#effbf5" stroke="#0b9d78"/>
+            <text x="551" y="174" font-size="11.5" font-weight="700" fill="#0b9d78" text-anchor="middle">每步直接省出 1.98 秒</text>
+
+            <text x="16" y="210" font-size="11.5" font-weight="600" fill="#707084">网络通道</text>
+            <rect x="96" y="193" width="76" height="24" rx="5" fill="#e6dafd"/>
+            <text x="134" y="209" font-size="10.5" font-weight="600" fill="#5c10c6" text-anchor="middle">预取 N+1</text>
+            <rect x="190" y="193" width="76" height="24" rx="5" fill="#e6dafd"/>
+            <text x="228" y="209" font-size="10.5" font-weight="600" fill="#5c10c6" text-anchor="middle">预取 N+2</text>
+            <rect x="284" y="193" width="76" height="24" rx="5" fill="#e6dafd"/>
+            <text x="322" y="209" font-size="10.5" font-weight="600" fill="#5c10c6" text-anchor="middle">预取 N+3</text>
+            <rect x="378" y="193" width="54" height="24" rx="5" fill="#d3f3e6"/>
+            <text x="405" y="209" font-size="10.5" font-weight="700" fill="#0b9d78" text-anchor="middle">减半汇总</text>
+          </svg>
+          <figcaption class="figure-caption">
+            <strong>图 2 · 流水线重叠示意图：</strong>让后台网络在芯片计算当前层时就提前把下一层资料搬到位，并把回传数据量压缩一半，大幅消灭卡顿等待。
+          </figcaption>
+        </figure>
+
+        <div class="gain-callout">
+          <div class="gain-callout-title">第一关战果 · 通信流水线疏通</div>
+          <div class="gain-grid">
+            <div>
+              <div class="gain-item-label">算力利用率 (MFU)</div>
+              <div class="gain-item-val">15.80% → 17.08% <span class="gain-badge">+1.28 pp</span></div>
+            </div>
+            <div>
+              <div class="gain-item-label">单步耗时变化</div>
+              <div class="gain-item-val">26.50s → 24.52s <span class="gain-badge teal">-1.98s</span></div>
+            </div>
+            <div>
+              <div class="gain-item-label">网络通信量</div>
+              <div class="gain-item-val">490 GB → 245 GB</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Stage 2 -->
+        <h2 id="stage2">第二关：显存不够？只把最费劲的“半成品”存进后台</h2>
+        <p>
+          训练模型时，芯片自己的高速内存（显存）非常紧张——每张卡只有 61 GB 可用，装完模型和基本工作区就几乎见底了。
+          因为放不下前向计算留下的全部中间草稿，框架默认采用“用完就扔、回头算反向时再从头算一遍”的省内存策略。
+        </p>
+        <p>
+          这样虽然不爆显存，但代价巨大：<strong>模型里最耗时、最费劲的两大核心计算模块，每一步都要白白做两遍！</strong>
+        </p>
+        <p>
+          很多人第一反应是：“主机上有 2400 GB 的大内存，把整层草稿全都搬过去存着不就行了？”
+          我们真试过，结果直接崩溃了。原因很直观：整层草稿高达 <strong>3~4 GB</strong>，16 张卡同时往主机搬运时通道带宽被挤爆，
+          搬运速度赶不上生产速度，大量半途中的大包裹堵死在显存里，瞬间触发内存溢出。
+        </p>
+        <p>
+          想通之后，我们总结出一条极其好用的<strong>“精准缓存法则”</strong>：
+        </p>
+        <ul>
+          <li><strong>好算但占地方的草稿</strong>（比如简单缩放、普通矩阵乘法）：照常现算，绝不搬家。</li>
+          <li><strong>体积很小、但重做极其费劲的核心半成品</strong>（每层只要 <strong>288~394 MB</strong>）：前向刚算完，立刻开一条独立的后台通道悄悄存进主机内存；等反向快要用到这一层时，提前一层悄悄取回来。</li>
+        </ul>
+        <p>
+          搬运这三四百 MB 只要 <strong>30~44 毫秒</strong>，而芯片算完一层要花 <strong>115~165 毫秒</strong>——搬运时间被计算盖得严严实实，
+          既彻底跳过两遍重算，又几乎不额外占用显存（仅增加 0.57 GB），且计算结果逐位完全一致。
+        </p>
+
+        <!-- Figure 3: Smart Selective Offload -->
+        <figure class="figure-block">
+          <svg viewBox="0 0 680 245" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="整层粗暴搬运导致内存溢出与精准只存核心半成品的对比">
+            <!-- Left box: Naive full offload -->
+            <rect x="16" y="14" width="310" height="214" rx="14" fill="#fff8f7" stroke="#f2d4d0"/>
+            <text x="34" y="42" font-size="13.5" font-weight="800" fill="#c0392b">✗ 整层全搬去主机内存（失败）</text>
+            <text x="34" y="61" font-size="11.5" fill="#707084">夹带大量好算但极占空间的中间草稿</text>
+
+            <rect x="34" y="80" width="274" height="44" rx="8" fill="#fdeceb" stroke="#e05246"/>
+            <text x="171" y="99" font-size="12" font-weight="700" fill="#b83227" text-anchor="middle">单层包裹：2.9 ~ 4.1 GB</text>
+            <text x="171" y="116" font-size="10.5" fill="#707084" text-anchor="middle">16 卡齐搬耗约 325 ms（远慢于每层计算）</text>
+
+            <!-- Arrow down -->
+            <path d="M171 128 L171 154" stroke="#e05246" stroke-width="2" stroke-dasharray="4 3"/>
+            <polygon points="171,160 165,151 177,151" fill="#e05246"/>
+
+            <rect x="34" y="164" width="274" height="46" rx="8" fill="#e05246"/>
+            <text x="171" y="184" font-size="12.5" font-weight="800" fill="#ffffff" text-anchor="middle">在途包裹越积越多 → 显存爆掉 (OOM)</text>
+            <text x="171" y="201" font-size="10.5" fill="#ffdedb" text-anchor="middle">还没搬完下一层又来了，进退两难</text>
+
+            <!-- Right box: Surgical selective cache -->
+            <rect x="354" y="14" width="310" height="214" rx="14" fill="#faf7ff" stroke="#d8c6fc"/>
+            <text x="372" y="42" font-size="13.5" font-weight="800" fill="#7a1cf6">✓ 精准只存核心半成品（成功）</text>
+            <text x="372" y="61" font-size="11.5" fill="#707084">大块头照常现算，只存最贵的那一小份结果</text>
+
+            <rect x="372" y="80" width="274" height="44" rx="8" fill="#f3ecff" stroke="#7a1cf6"/>
+            <text x="509" y="99" font-size="12" font-weight="700" fill="#5c10c6" text-anchor="middle">精简包裹：仅 288 ~ 394 MB / 层</text>
+            <text x="509" y="116" font-size="10.5" fill="#5c5c6e" text-anchor="middle">后台搬运仅 30~44 ms ≪ 115~165 ms 计算</text>
+
+            <!-- Arrow down -->
+            <path d="M509 128 L509 154" stroke="#0b9d78" stroke-width="2"/>
+            <polygon points="509,160 503,151 515,151" fill="#0b9d78"/>
+
+            <rect x="372" y="164" width="274" height="46" rx="8" fill="#0b9d78"/>
+            <text x="509" y="184" font-size="12.5" font-weight="800" fill="#ffffff" text-anchor="middle">零等待掩盖 · 彻底跳过核心重算</text>
+            <text x="509" y="201" font-size="10.5" fill="#d7f7ea" text-anchor="middle">每步省 1.58 秒，峰值显存仅 +0.57 GB</text>
+          </svg>
+          <figcaption class="figure-caption">
+            <strong>图 3 · 精准缓存对比：</strong>省内存不是越全搬越好，关键是看“搬运时间是否小于计算间隔”。只搬体积小、重算最贵的核心输出，才能实现免费提速。
+          </figcaption>
+        </figure>
+
+        <div class="gain-callout">
+          <div class="gain-callout-title">第二关战果 · 精准后台缓存</div>
+          <div class="gain-grid">
+            <div>
+              <div class="gain-item-label">算力利用率 (MFU)</div>
+              <div class="gain-item-val">17.08% → 18.25% <span class="gain-badge">+1.17 pp</span></div>
+            </div>
+            <div>
+              <div class="gain-item-label">单步耗时变化</div>
+              <div class="gain-item-val">24.52s → 22.94s <span class="gain-badge teal">-1.58s</span></div>
+            </div>
+            <div>
+              <div class="gain-item-label">额外显存代价</div>
+              <div class="gain-item-val">仅 +0.57 GB</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Stage 3 -->
+        <h2 id="stage3">第三关：给零碎杂活“打包合并”，告别反复折腾</h2>
+        <p>
+          把芯片内部的真实工作时间拆开后，我们发现了一个反直觉的现象：
+          <strong>芯片花在“整理数据、倒腾格式、反复拷贝”这些零碎杂活上的时间，居然比真正做核心矩阵计算的时间还要长！</strong>
+        </p>
+        <p>
+          就像一位大厨切菜只花 5 分钟，却花 10 分钟不停把盘子从冰箱端出来、放回去、再端出来。
+          既然当前国产芯片上的自动编译融合工具还不成熟（我们在后面踩坑清单里会详细说），我们就撸起袖子，把最痛的几处零碎活手动收拾干净：
+        </p>
+        <ul>
+          <li><strong>砍掉纯属多余的搬运</strong>：以前每步要给 256 个专家的梯度做一次巨型转置（白搬 128 GB 数据），改用原生排列直接计算；以前把数据先翻倍再做归一化，调整顺序变成“先算完再翻倍”，计算量和内存占用直接砍半；把隐藏的 1,080 次零散切片拷贝提前理顺。</li>
+          <li><strong>手写合并小工序</strong>：把原本要连续读写 3~4 遍显存的归一化和门控激活步骤，合并成一趟就能算完的连贯动作——单模块直接提速 <strong>2.2~3.6 倍</strong>。</li>
+          <li><strong>调顺内存和分块节奏</strong>：开启弹性显存池减少碎片，微调卷积核的分块大小，顺带再抠出近 0.4 秒。</li>
+        </ul>
+
+        <!-- Figure 4: Fragmented vs Fused -->
+        <figure class="figure-block">
+          <svg viewBox="0 0 680 218" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="零碎多步读写显存与合并单步执行对比">
+            <!-- Top: Fragmented -->
+            <text x="16" y="24" font-size="13" font-weight="750" fill="#111118">优化前：每道小工序都要来回读写一次显存（带宽被耗干）</text>
+            <g font-size="11" text-anchor="middle">
+              <rect x="16" y="42" width="112" height="36" rx="7" fill="#f1f0f7" stroke="#d8d5e6"/>
+              <text x="72" y="64" font-weight="600" fill="#434354">① 切分 / 拷贝</text>
+
+              <path d="M132 60 L156 60" stroke="#9696a8" stroke-width="1.6"/>
+              <polygon points="160,60 153,56 153,64" fill="#9696a8"/>
+
+              <rect x="162" y="42" width="112" height="36" rx="7" fill="#f1f0f7" stroke="#d8d5e6"/>
+              <text x="218" y="64" font-weight="600" fill="#434354">② 归一化</text>
+
+              <path d="M278 60 L302 60" stroke="#9696a8" stroke-width="1.6"/>
+              <polygon points="306,60 299,56 299,64" fill="#9696a8"/>
+
+              <rect x="308" y="42" width="112" height="36" rx="7" fill="#f1f0f7" stroke="#d8d5e6"/>
+              <text x="364" y="64" font-weight="600" fill="#434354">③ 拼接大张量</text>
+
+              <path d="M424 60 L448 60" stroke="#9696a8" stroke-width="1.6"/>
+              <polygon points="452,60 445,56 445,64" fill="#9696a8"/>
+
+              <rect x="454" y="42" width="112" height="36" rx="7" fill="#f1f0f7" stroke="#d8d5e6"/>
+              <text x="510" y="64" font-weight="600" fill="#434354">④ 门控激活</text>
+
+              <rect x="578" y="42" width="86" height="36" rx="7" fill="#fdeceb"/>
+              <text x="621" y="64" font-weight="700" fill="#c0392b">4 次搬运</text>
+            </g>
+
+            <!-- Divider -->
+            <line x1="16" y1="100" x2="664" y2="100" stroke="#ecebf3" stroke-width="1"/>
+
+            <!-- Bottom: Fused -->
+            <text x="16" y="124" font-size="13" font-weight="750" fill="#7a1cf6">优化后：手写合并成一道工序，芯片片上一次搞定</text>
+            <g font-size="11.5" text-anchor="middle">
+              <rect x="16" y="142" width="108" height="40" rx="8" fill="#f5f0ff" stroke="#d3bdfc"/>
+              <text x="70" y="166" font-weight="650" fill="#5c10c6">读入一次</text>
+
+              <path d="M128 162 L156 162" stroke="#7a1cf6" stroke-width="2"/>
+              <polygon points="162,162 154,157 154,167" fill="#7a1cf6"/>
+
+              <rect x="164" y="140" width="248" height="44" rx="10" fill="#7a1cf6"/>
+              <text x="288" y="160" font-weight="800" fill="#ffffff">融合计算核（片上高速缓存直出）</text>
+              <text x="288" y="176" font-size="10.5" fill="#e5d4ff">归一化 + 门控激活一气呵成 · 零中间落地</text>
+
+              <path d="M416 162 L444 162" stroke="#7a1cf6" stroke-width="2"/>
+              <polygon points="450,162 442,157 442,167" fill="#7a1cf6"/>
+
+              <rect x="452" y="142" width="108" height="40" rx="8" fill="#f5f0ff" stroke="#d3bdfc"/>
+              <text x="506" y="166" font-weight="650" fill="#5c10c6">写出一次</text>
+
+              <rect x="572" y="142" width="92" height="40" rx="8" fill="#effbf5" stroke="#0b9d78"/>
+              <text x="618" y="160" font-size="11.5" font-weight="800" fill="#0b9d78">提速 2.2~3.6×</text>
+              <text x="618" y="175" font-size="10" fill="#0b9d78">显存反降</text>
+            </g>
+          </svg>
+          <figcaption class="figure-caption">
+            <strong>图 4 · 合并零碎工序的效果：</strong>消除中间结果反复读写显存后，这一轮我们第一次把芯片“打杂耗时”压到低于“核心矩阵计算耗时”，跨过 20% MFU 门槛。
+          </figcaption>
+        </figure>
+
+        <div class="gain-callout">
+          <div class="gain-callout-title">第三关战果 · 清理搬运与合并杂活</div>
+          <div class="gain-grid">
+            <div>
+              <div class="gain-item-label">算力利用率 (MFU)</div>
+              <div class="gain-item-val">18.25% → 19.97% <span class="gain-badge">+1.72 pp</span></div>
+            </div>
+            <div>
+              <div class="gain-item-label">单步耗时变化</div>
+              <div class="gain-item-val">22.94s → 20.97s <span class="gain-badge teal">-1.97s</span></div>
+            </div>
+            <div>
+              <div class="gain-item-label">真实吞吐</div>
+              <div class="gain-item-val">突破 50,115 tok/s</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Stage 4 -->
+        <h2 id="stage4">第四关：拒绝“忙的忙死、闲的闲死”——公平分活</h2>
+        <p>
+          前面三关把单张卡内部的效率抠得差不多了，但打开 16 张卡的全局时间线一看，又冒出一个大问题：
+          <strong>每一步里，总有一大批卡干完活后在集合点干等 300~700 毫秒！</strong>
+        </p>
+        <p>
+          一开始我们也纳闷：每张卡分到的总字数明明几乎一模一样（都在 32,700 左右），怎么还会有人慢这么多？
+          把 16 张卡的数据打开仔细一查，才发现多模态训练里藏着一个极易被忽略的<strong>双重失衡</strong>：
+        </p>
+        <ol>
+          <li><strong>看图工作量相差高达 63 倍</strong>：虽然总长度差不多，但有的卡塞了四五十张高清图或一整段视频，有的卡几乎是纯文字。最极端的时候，<strong>1 张卡独自扛着 39,000 个视频图像块，另外 15 张卡是 0</strong>——15 个人站在原地干等 1 个人看完视频。</li>
+          <li><strong>精读长文章的工作量相差 20 倍</strong>：在“全局精读层”里，计算量是按单篇文章长度的<strong>平方</strong>增长的。1 篇 3 万字的论文，读起来比 16 篇 2 千字短文费劲近 20 倍。</li>
+          <li><strong>最雪上加霜的是“负相关”</strong>：图片多的卡通常文本短，看图慢、读文快；图片少的卡常塞着超长纯文本，看图快、读文慢——结果整个团队每一步被迫<strong>连着吃两次长尾互等</strong>！</li>
+        </ol>
+        <p>
+          为了在<strong>绝对不影响训练效果</strong>的前提下解决这个问题，我们设计了一套两步“无损公平分活”方案：
+        </p>
+        <ul>
+          <li><strong>视觉帧打散平分、看完原样归还</strong>：由于看图模块每张图、每帧视频都是独立处理的，我们在进入视觉模块前，把 16 张卡手里的所有图像与视频帧临时汇总清单，按“先放大图、再用小图填缝”的方式均匀派给 16 张卡一起看；看完后按原顺序发回原卡，100% 不改任何结果。视觉不均度直接从 <strong>2.15 倍压平到 1.01 倍</strong>，原本 3 次长达半秒的集合点干等<strong>彻底清零（3 → 0）</strong>！</li>
+          <li><strong>单步内两批任务“先重后轻”排好队</strong>：每张卡每一步都要连续算两小批数据。原本重活、轻活随机乱排，导致两轮都有慢卡拖后腿。我们让每张卡在本地默默按精读压力从重到轻排个序——<strong>第一轮重活大家一起扛，第二轮轻活大家一起飞</strong>。因为同一大步里的梯度累加满足加法交换律，数学上 100% 等价，连一字节网络通信都不用增加。</li>
+        </ul>
+
+        <!-- Figure 5: Load Balancing Diagram -->
+        <figure class="figure-block">
+          <svg viewBox="0 0 680 230" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="视觉任务跨卡负载不均对比优化后均匀分布">
+            <!-- Left: Before -->
+            <text x="20" y="24" font-size="13" font-weight="750" fill="#111118">优化前：冷热悬殊（不均度 2.15×，最高相差 63 倍）</text>
+            <line x1="20" y1="180" x2="318" y2="180" stroke="#e5e3ef" stroke-width="1"/>
+            <!-- Wait line -->
+            <line x1="20" y1="54" x2="318" y2="54" stroke="#e05246" stroke-width="1.2" stroke-dasharray="4 3"/>
+            <text x="316" y="48" font-size="10.5" font-weight="700" fill="#e05246" text-anchor="end">全队被迫等最慢的卡（干等 333~645 ms）</text>
+            <!-- Uneven 8 representative ranks -->
+            <g>
+              <rect x="28" y="164" width="24" height="16" rx="4" fill="#d9d7e8"/>
+              <rect x="64" y="138" width="24" height="42" rx="4" fill="#d9d7e8"/>
+              <rect x="100" y="172" width="24" height="8" rx="3" fill="#d9d7e8"/>
+              <rect x="136" y="54" width="24" height="126" rx="4" fill="#e05246"/>
+              <rect x="172" y="148" width="24" height="32" rx="4" fill="#d9d7e8"/>
+              <rect x="208" y="120" width="24" height="60" rx="4" fill="#d9d7e8"/>
+              <rect x="244" y="168" width="24" height="12" rx="3" fill="#d9d7e8"/>
+              <rect x="280" y="96" width="24" height="84" rx="4" fill="#eb8a82"/>
+            </g>
+            <text x="169" y="204" font-size="11.5" fill="#707084" text-anchor="middle">不同算力卡上的视觉工作量（代表样本）</text>
+
+            <!-- Arrow middle -->
+            <path d="M330 116 L354 116" stroke="#7a1cf6" stroke-width="2.2"/>
+            <polygon points="360,116 351,110 351,122" fill="#7a1cf6"/>
+
+            <!-- Right: After -->
+            <text x="372" y="24" font-size="13" font-weight="750" fill="#7a1cf6">优化后：帧级平分 + 归还（不均度 ~1.01×）</text>
+            <line x1="372" y1="180" x2="664" y2="180" stroke="#e5e3ef" stroke-width="1"/>
+            <line x1="372" y1="126" x2="664" y2="126" stroke="#0b9d78" stroke-width="1.2" stroke-dasharray="4 3"/>
+            <text x="662" y="119" font-size="10.5" font-weight="700" fill="#0b9d78" text-anchor="end">齐步完工 · 视觉长等待 3 → 0 清零</text>
+            <!-- Balanced bars -->
+            <g fill="#7a1cf6">
+              <rect x="380" y="128" width="24" height="52" rx="4"/>
+              <rect x="415" y="126" width="24" height="54" rx="4"/>
+              <rect x="450" y="129" width="24" height="51" rx="4"/>
+              <rect x="485" y="127" width="24" height="53" rx="4"/>
+              <rect x="520" y="128" width="24" height="52" rx="4"/>
+              <rect x="555" y="126" width="24" height="54" rx="4"/>
+              <rect x="590" y="129" width="24" height="51" rx="4"/>
+              <rect x="625" y="127" width="24" height="53" rx="4"/>
+            </g>
+            <text x="518" y="204" font-size="11.5" fill="#707084" text-anchor="middle">16 张卡齐头并进 · 0 额外显存 · 100% 精度无损</text>
+          </svg>
+          <figcaption class="figure-caption">
+            <strong>图 5 · 多模态跨卡负载均衡效果：</strong>把高耸的“视频/大图孤峰”削平并均匀分摊给全队，再把每卡两轮小批按“先重后轻”配对，整体耗时一举跨进 20 秒大关。
+          </figcaption>
+        </figure>
+
+        <div class="gain-callout">
+          <div class="gain-callout-title">第四关战果 · 多模态无损负载均衡</div>
+          <div class="gain-grid">
+            <div>
+              <div class="gain-item-label">算力利用率 (MFU)</div>
+              <div class="gain-item-val">19.97% → 20.91% <span class="gain-badge">+0.94 pp</span></div>
+            </div>
+            <div>
+              <div class="gain-item-label">单步耗时变化</div>
+              <div class="gain-item-val">20.97s → 19.98s <span class="gain-badge teal">-0.99s</span></div>
+            </div>
+            <div>
+              <div class="gain-item-label">额外显存代价</div>
+              <div class="gain-item-val">0 GB（完全免费）</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Stage 5 -->
+        <h2 id="stage5">第五关：意想不到的收尾——把包裹“补齐标准箱”</h2>
+        <p>
+          做到这里，我们突然提出一个非常朴素的疑问：既然每张卡的数据长度都在 32,650~32,768 之间，
+          离标准长度 32,768 只差不到 <strong>0.2%</strong>，为什么还要让芯片迁就这点变来变去的零头？
+          直接把末尾那一点点空隙补齐成标准长度，会不会更快？
+        </p>
+        <p>
+          一试之下，效果出乎意料地好！原来为了适应每次都不一样的零头长度，模型 30 层内部每步要临时补边 <strong>600 次</strong>、
+          反复切回主机重新算排班表 <strong>120 次</strong>，还把显存池切得支离破碎。
+          仅改了 1 行配置在入口处统一补齐标准长度（同时确保补齐的空位不计入有效吞吐、不参与梯度更新），
+          不仅<strong>每步又快了 0.57 秒</strong>，连峰值显存都顺带<strong>反降了 0.26 GB</strong>！
+        </p>
+
+        <div class="gain-callout">
+          <div class="gain-callout-title">第五关战果 · 入口定长对齐（最终稳态）</div>
+          <div class="gain-grid">
+            <div>
+              <div class="gain-item-label">算力利用率 (MFU)</div>
+              <div class="gain-item-val">20.91% → 21.54% <span class="gain-badge">+0.63 pp</span></div>
+            </div>
+            <div>
+              <div class="gain-item-label">单步耗时变化</div>
+              <div class="gain-item-val">19.98s → 19.41s <span class="gain-badge teal">-0.57s</span></div>
+            </div>
+            <div>
+              <div class="gain-item-label">峰值显存</div>
+              <div class="gain-item-val">52.83 → 52.57 GB</div>
+            </div>
+          </div>
+          <div class="gain-note">注：稳态峰值 MFU 达 <strong>22.30%</strong>，单步最快 <strong>18.77 秒</strong>，峰值真实吞吐达 <strong>55,886 tok/s</strong>。</div>
+        </div>
+
+        <!-- Pitfalls -->
+        <h2 id="pitfalls">同样宝贵的“踩坑清单”</h2>
+        <p>
+          做系统优化，知道“什么不该做”往往和知道“该做什么”一样值钱。这 24 组实验里，有 4 个听起来很诱人、但被实测证伪的方向，我们都果断回退了：
+        </p>
+        <div class="pitfall-grid">
+          <div class="pitfall-card">
+            <span class="pitfall-tag">已回退 · 暴跌 -3.8 pp</span>
+            <h4>16 卡强开“专家并行”</h4>
+            <p>直觉上觉得按专家分摊参数能省通信，但 16 卡规模偏小，额外引入的跨卡路由流量高达 440 GB，远超省下的开销，速度反而慢了 8 秒多。</p>
+          </div>
+          <div class="pitfall-card">
+            <span class="pitfall-tag">已回退 · 触发 OOM</span>
+            <h4>把整层草稿搬到主机内存</h4>
+            <p>16 卡齐搬触发通道拥堵，加上反向提前拉回形成双份占位，瞬间顶穿显存上限——这也倒逼我们想出了后来大获成功的“精准缓存法则”。</p>
+          </div>
+          <div class="pitfall-card">
+            <span class="pitfall-tag">已回退 · 编译栈受限</span>
+            <h4>直接套用自动图编译加速</h4>
+            <p>在 CUDA 生态里一键提速的自动编译工具，目前在国产芯片 + 动态变长多模态训练下，四大后端全线遇到动态形状报错或算子缺失，只能靠手写合并绕道超车。</p>
+          </div>
+          <div class="pitfall-card">
+            <span class="pitfall-tag">已回退 · 负收益</span>
+            <h4>为了省一次算而多写 512 MB</h4>
+            <p>试图把轻量卷积的中间结果存下来免得重算，但芯片在这类算子上瓶颈是“读写速度”而非“计算速度”，多写一次反而抵消了全部收益。</p>
+          </div>
+        </div>
+
+        <!-- Summary -->
+        <h2 id="summary">最终成绩单与三条心法</h2>
+        <p>把最初的基线和最终保留 16 项优化的版本放在一起看，所有进步都是实打实、精度零妥协的纯系统收益：</p>
+
+        <div class="clean-table-wrap">
+          <table class="clean-table">
+            <thead>
+              <tr>
+                <th>核心指标</th>
+                <th>初始基线</th>
+                <th>最终优化版</th>
+                <th>净变化</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr class="highlight-row">
+                <td>真实有效吞吐（16 卡总计）</td>
+                <td>39,550 tok/s</td>
+                <td>54,046 tok/s（峰值 55,886）</td>
+                <td class="delta-good">+36.7%</td>
+              </tr>
+              <tr>
+                <td>端到端单步耗时</td>
+                <td>26.50 秒 / 步</td>
+                <td>19.41 秒 / 步（最快 18.77 秒）</td>
+                <td class="delta-good">-7.09 秒（提速 36.5%）</td>
+              </tr>
+              <tr>
+                <td>混合架构算力利用率 (MFU)</td>
+                <td>15.80%</td>
+                <td>21.54%（峰值 22.30%）</td>
+                <td class="delta-pos">+5.74 pp</td>
+              </tr>
+              <tr>
+                <td>单卡峰值显存占用</td>
+                <td>51.66 GB</td>
+                <td>52.57 GB（距红线仍留 8.4 GB）</td>
+                <td>+0.91 GB（可控）</td>
+              </tr>
+              <tr>
+                <td>模型结构与训练精度</td>
+                <td>基准对齐</td>
+                <td>Loss / 准确率 / 梯度范数全对齐</td>
+                <td class="delta-good">100% 无损</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p>回过头来看，比起某一行具体的代码技巧，这次实战沉淀下来最可复用的其实是三条朴素的心法：</p>
+        <ol>
+          <li><strong>看全局，不凭直觉</strong>：如果只盯着单张卡看，永远发现不了 15 张卡干等 1 张卡看视频的巨型气泡；如果只按经验全量卸载显存，就会一头撞上带宽墙。</li>
+          <li><strong>用小步快跑对抗复杂性</strong>：每次只动一个变量、跑完就记数，坏了立刻退回去。24 组实验里正是靠这套笨办法，把每一份收益都算得清清楚楚。</li>
+          <li><strong>把算力账算明白</strong>：训练提速不只是把核心计算写快，更在于让芯片少等、少搬、少返工、大家齐步走——把全链路打通，速度自然就上来了。</li>
+        </ol>
+      </div>
+    </article>
+
+    <!-- Sticky Right TOC -->
+    <aside class="article-toc" aria-label="文章目录">
+      <div class="toc-title">本文目录</div>
+      <ul class="toc-list">
+        <li><a href="#intro" class="active">为什么要做这件事</a></li>
+        <li><a href="#metrics">先看懂成绩单</a></li>
+        <li><a href="#stage1">① 边干活边传文件</a></li>
+        <li><a href="#stage2">② 只存核心半成品</a></li>
+        <li><a href="#stage3">③ 给零碎活打包合并</a></li>
+        <li><a href="#stage4">④ 多模态公平分活</a></li>
+        <li><a href="#stage5">⑤ 补齐标准箱</a></li>
+        <li><a href="#pitfalls">同样宝贵的踩坑清单</a></li>
+        <li><a href="#summary">最终成绩与心法</a></li>
+      </ul>
+    </aside>
+  </div>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div>© 2026 AI Infra · Engineering Notes</div>
+      <div><a href="../index.html" style="color: var(--accent); font-weight: 600;">← 返回主页</a></div>
+    </div>
+  </footer>
+
+  <script src="../assets/blog.js"></script>
+</body>
+</html>
